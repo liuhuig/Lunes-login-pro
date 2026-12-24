@@ -24,7 +24,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install xvfb x11-utils xdotool scrot fonts-noto-cjk -y
-          pip install seleniumbase aiohttp requests
+          pip install seleniumbase aiohttp requests pyautogui
           seleniumbase install chromedriver
 
       - name: 🌐 设置sing-box代理转发
@@ -39,9 +39,26 @@ jobs:
           ACCOUNT: ${{ secrets.ACCOUNT }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: |
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
           python3 app.py
+
+      - name: 📤 上传调试截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lunes-debug-screenshots
+          path: |
+            turnstile_debug.png
+            turnstile_after.png
+            login_load_fail.png
+            login_turnstile_fail.png
+            login_failed.png
+            server_list_fail.png
+            visit_server_fail.png
+          if-no-files-found: ignore
 
       - name: 🧹 清理旧的工作流运行记录
         env:
