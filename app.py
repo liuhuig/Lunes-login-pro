@@ -23,7 +23,7 @@ EMAIL        = os.environ.get("LUNES_EMAIL") or ""     # 登录邮箱
 PASSWORD     = os.environ.get("LUNES_PASSWORD") or ""  # 登录密码
 TG_CHAT_ID   = os.environ.get("TG_CHAT_ID") or ""      # chat id, 可选
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""    # bot token, 可选
-TIMEZONE     = os.environ.get("TIMEZONE") or "Asia/Tokyo"  # 浏览器时区，建议与代理出口对齐
+TIMEZONE     = os.environ.get("TIMEZONE", "").strip()  # 留空则自动按出口 IP 对齐
 
 LOGIN_URL = "https://betadash.lunes.host/login?next=/"
 
@@ -73,7 +73,7 @@ def send_tg_message(status_icon, status_text, extra_text=""):
         print(f"  ⚠️ Telegram 通知发送异常: {e}")
 
 
-# ---------- 基础 JS 工具 ----------
+# ---------- 基础 JS 与时区工具 ----------
 def js(sb, script, default=None, errors=None):
     """执行注入 JS; execute_script 失败时退回 sb.cdp.evaluate。"""
     try:
@@ -89,6 +89,38 @@ def js(sb, script, default=None, errors=None):
             if errors is not None:
                 errors.append(f"cdp.evaluate: {type(e2).__name__}: {e2}")
             return default
+
+
+def detect_ip_and_timezone(proxy_server: str = ""):
+    """通过代理查询当前出口 IP 和对应的 IANA 时区。"""
+    proxies = {"http": proxy_server, "https": proxy_server} if proxy_server else None
+
+    # 优先使用 ipwho.is (HTTPS)
+    try:
+        r = requests.get("https://ipwho.is/", proxies=proxies, timeout=10)
+        data = r.json()
+        if data.get("success"):
+            ip = data.get("ip", "")
+            tz = (data.get("timezone") or {}).get("id", "")
+            if tz:
+                return ip, tz
+    except Exception:
+        pass
+
+    # 兜底使用 ip-api.com
+    try:
+        r = requests.get(
+            "http://ip-api.com/json/?fields=status,query,timezone",
+            proxies=proxies,
+            timeout=10,
+        )
+        data = r.json()
+        if data.get("status") == "success" and data.get("timezone"):
+            return data.get("query", ""), data.get("timezone", "")
+    except Exception:
+        pass
+
+    return "", "America/Los_Angeles"
 
 
 def apply_timezone(sb, tz=None) -> None:
@@ -653,7 +685,7 @@ def main():
     print("   Lunes 自动登录续期 (多账号加强过盾版)")
     print("#" * 25)
 
-    global EMAIL, PASSWORD
+    global EMAIL, PASSWORD, TIMEZONE
 
     # 读取换行格式的 ACCOUNT 环境变量
     accounts_str = os.environ.get("ACCOUNT", "")
@@ -678,6 +710,7 @@ def main():
 
     is_proxy = os.environ.get("IS_PROXY", "false").lower() == "true"
     headless = os.environ.get("HEADLESS", "false").lower() == "true"
+    proxy_str = ""
 
     sb_kwargs = {
         "uc": True,
@@ -694,6 +727,14 @@ def main():
         chrome_args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
     else:
         print("🌐 未使用代理，直连访问")
+
+    # 自动按出口 IP 对齐时区
+    if not TIMEZONE:
+        detected_ip, detected_tz = detect_ip_and_timezone(proxy_str if is_proxy else "")
+        TIMEZONE = detected_tz
+        print(f"🕒 自动对齐时区: {TIMEZONE} (出口 IP: {detected_ip or '未知'})")
+    else:
+        print(f"🕒 使用环境变量指定时区: {TIMEZONE}")
 
     if os.name != "nt":
         # Linux/Xvfb 无 GPU 时用 SwiftShader 提供 WebGL，避免触发 CF 机器人判定
