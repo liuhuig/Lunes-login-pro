@@ -298,17 +298,19 @@ def login(sb) -> bool:
     sb.click('button[type="submit"]')
     print("⏳ 等待登录跳转...")
 
-    for _ in range(12):
+    for _ in range(15):
         time.sleep(1)
-        cur_url = sb.get_current_url().split('?')[0].lower()
+        cur_url = sb.get_current_url().split('#')[0].split('?')[0].lower()
         page_title = sb.get_title() or ""
-        if cur_url.startswith("https://betadash.lunes.host") or "Lunes host | Account page" in page_title.lower():
+        if cur_url.startswith("https://betadash.lunes.host") and "/login" not in cur_url:
             break
 
-    cur_url = sb.get_current_url().split('?')[0].lower()
+    cur_url = sb.get_current_url().split('#')[0].split('?')[0].lower()
     page_title = sb.get_title() or ""
 
-    if "login" not in cur_url and "account" in page_title.lower():
+    if cur_url.startswith("https://betadash.lunes.host") and "/login" not in cur_url and any(
+        kw in page_title.lower() for kw in ("control panel", "account", "lunes host")
+    ):
         print(f"✅ 登录成功！(URL: {sb.get_current_url()}, Title: {page_title})")
         return True
 
@@ -316,18 +318,199 @@ def login(sb) -> bool:
     sb.save_screenshot("login_failed.png")
     return False
 
-# 访问服务器页面
+
+# ---------- 续期流程辅助: 公告弹窗与广告插页 (google_vignette) 处理 ----------
+_AD_VIGNETTE_FIND_JS = """
+function findCloseBtn() {
+    var best = null, bestArea = 1e12;
+    var els = document.querySelectorAll('div, span, button, a, [role="button"]');
+    for (var i = 0; i < els.length; i++) {
+        var e = els[i];
+        if ((e.textContent || '').trim() === 'Close') {
+            var r = e.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.top < 120) {
+                var area = r.width * r.height;
+                if (area < bestArea) { bestArea = area; best = e; }
+            }
+        }
+    }
+    return best;
+}
+"""
+
+_AD_VIGNETTE_DETECT_JS = _AD_VIGNETTE_FIND_JS + """
+return findCloseBtn() !== null;
+"""
+
+_AD_VIGNETTE_CLOSE_JS = _AD_VIGNETTE_FIND_JS + """
+var btn = findCloseBtn();
+if (btn) { btn.click(); return true; }
+return false;
+"""
+
+_AD_VIGNETTE_BIG_IFRAME_JS = """
+var ifr = document.querySelectorAll('iframe');
+for (var i = 0; i < ifr.length; i++) {
+    var s = (ifr[i].src || '');
+    if (s.indexOf('challenges.cloudflare.com') >= 0) continue;
+    var r = ifr[i].getBoundingClientRect();
+    if (r.width >= window.innerWidth * 0.6 && r.height >= window.innerHeight * 0.6) return true;
+}
+return false;
+"""
+
+
+def _js_safe(sb, script, default=None):
+    try:
+        res = sb.execute_script(script)
+        return default if res is None else res
+    except Exception:
+        return default
+
+
+def _dismiss_announcement_popup(sb) -> bool:
+    """关闭 Lunes 控制面板登录后的公告弹窗 (<dialog class="announcement-dialog">)。"""
+    closed = False
+    for _ in range(5):
+        clicked = _js_safe(sb, """
+            var btns = document.querySelectorAll('dialog.announcement-dialog[open] [data-announcement-close], .announcement-dialog__confirm, .announcement-dialog__close');
+            for (var i = 0; i < btns.length; i++) {
+                var r = btns[i].getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) {
+                    btns[i].click();
+                    return true;
+                }
+            }
+            var dlgs = document.querySelectorAll('dialog.announcement-dialog[open]');
+            if (dlgs.length > 0) {
+                try { dlgs[0].close(); return true; } catch (e) {}
+            }
+            return false;
+        """, False)
+        if not clicked:
+            break
+        closed = True
+        print("📢 已关闭公告弹窗")
+        time.sleep(0.5)
+    return closed
+
+
+def _is_ad_vignette(sb) -> bool:
+    """检测是否出现 google_vignette 全屏广告插页（以可见 Close 按钮或大尺寸广告 iframe 为准）。"""
+    if _js_safe(sb, _AD_VIGNETTE_DETECT_JS, False):
+        return True
+    if _js_safe(sb, _AD_VIGNETTE_BIG_IFRAME_JS, False):
+        return True
+    return False
+
+
+def _close_ad_in_iframes(sb) -> bool:
+    """切进跨域广告 iframe 查找并点击 Close / Done。"""
+    try:
+        frames = sb.find_elements("iframe")
+    except Exception:
+        return False
+    xpaths = [
+        '//*[normalize-space(.)="Close"]',
+        '//*[@aria-label="Close"]',
+        '//*[normalize-space(.)="Done"]',
+    ]
+    for f in frames:
+        try:
+            sb.switch_to_frame(f)
+        except Exception:
+            try:
+                sb.switch_to_default_content()
+            except Exception:
+                pass
+            continue
+        clicked = False
+        for xp in xpaths:
+            try:
+                els = sb.find_elements(xp, by="xpath")
+            except Exception:
+                els = []
+            for el in els:
+                try:
+                    if el.is_displayed():
+                        el.click()
+                        clicked = True
+                        break
+                except Exception:
+                    pass
+            if clicked:
+                break
+        try:
+            sb.switch_to_default_content()
+        except Exception:
+            pass
+        if clicked:
+            return True
+    return False
+
+
+def _close_ad_vignette(sb) -> bool:
+    if _js_safe(sb, _AD_VIGNETTE_CLOSE_JS, False):
+        return True
+    return _close_ad_in_iframes(sb)
+
+
+def _normalize_url(url: str) -> str:
+    return (url or "").split('#')[0].split('?')[0].rstrip('/')
+
+
+# 访问服务器页面（续期核心流程）
 def visit_server(sb) -> (bool, dict):
     print("🔍 正在查找服务器卡片...")
-    try:
-        sb.wait_for_element('a.server-card', timeout=15)
-    except Exception:
-        print("❌ 未找到服务器卡片（可能没有服务器）")
-        return False, {"error": "未找到服务器卡片，可能账户无服务器"}
 
-    cards = sb.find_elements('a.server-card')
+    # 先关闭可能遮挡页面的公告弹窗或广告插页
+    _dismiss_announcement_popup(sb)
+    if _is_ad_vignette(sb):
+        print("🖼️ 检测到广告插页, 尝试关闭...")
+        _close_ad_vignette(sb)
+        time.sleep(1)
+
+    # 服务器列表已改为异步加载 (Loading servers…), 等待卡片出现; 超时刷新重试一次
+    card_selectors = ['a.server-card', 'a[href*="/servers/"]']
+    target_selector = None
+    cards = []
+
+    for round_idx in range(2):
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            _dismiss_announcement_popup(sb)
+            for sel in card_selectors:
+                try:
+                    found = sb.find_elements(sel)
+                    valid = [el for el in found if re.search(r'/servers/(\d+)', el.get_attribute('href') or '')]
+                    if valid:
+                        target_selector = sel
+                        cards = valid
+                        break
+                except Exception:
+                    pass
+            if cards:
+                break
+            time.sleep(1)
+
+        if cards:
+            break
+        if round_idx == 0:
+            print("⏳ 暂未加载出服务器卡片, 刷新页面重试...")
+            try:
+                sb.refresh()
+                sb.wait_for_ready_state_complete()
+            except Exception:
+                pass
+            time.sleep(3)
+
     if not cards:
-        return False, {"error": "未找到服务器卡片"}
+        print("❌ 未找到服务器卡片（可能没有服务器或加载失败）")
+        try:
+            sb.save_screenshot("server_list_fail.png")
+        except Exception:
+            pass
+        return False, {"error": "未找到服务器卡片，可能账户无服务器"}
 
     card = cards[0]
     href = card.get_attribute('href')
@@ -339,18 +522,81 @@ def visit_server(sb) -> (bool, dict):
         return False, {"error": f"无法从 href 解析服务器 ID: {href}"}
 
     server_id = match.group(1)
+    expected_url = f"https://betadash.lunes.host/servers/{server_id}"
     print(f"🖱️ 点击服务器卡片 (ID: {server_id})")
-    card.click()
+
+    try:
+        card.click()
+    except Exception as e:
+        print(f"⚠️ 直接点击卡片失败 ({e}), 尝试关闭弹窗/广告后重试...")
+        _dismiss_announcement_popup(sb)
+        _close_ad_vignette(sb)
+        time.sleep(1)
+        try:
+            sb.click(target_selector)
+        except Exception:
+            pass
     time.sleep(3)
 
-    expected_url_prefix = f"https://betadash.lunes.host/servers/{server_id}"
+    # 处理点击卡片后可能弹出的 google_vignette 广告插页 (先点 Close, 关不掉则刷新重进)
+    for attempt in range(3):
+        cur_clean = _normalize_url(sb.get_current_url())
+        if cur_clean == expected_url and not _is_ad_vignette(sb):
+            break
+
+        if _is_ad_vignette(sb) or "google_vignette" in (sb.get_current_url() or ""):
+            print(f"🖼️ 检测到广告插页 (第 {attempt + 1}/3 次), 尝试点击 Close 关闭...")
+            clicked_close = _close_ad_vignette(sb)
+            time.sleep(2)
+            if clicked_close and _normalize_url(sb.get_current_url()) == expected_url and not _is_ad_vignette(sb):
+                print("✅ 广告插页已关闭并进入服务器页")
+                break
+            print("🔄 广告插页未完全清除, 刷新页面清除插页并重新进入服务器...")
+            try:
+                sb.refresh()
+                sb.wait_for_ready_state_complete()
+            except Exception:
+                pass
+            time.sleep(3)
+            _dismiss_announcement_popup(sb)
+            try:
+                sb.open(expected_url)
+                sb.wait_for_ready_state_complete()
+            except Exception as e:
+                print(f"⚠️ 打开服务器页异常: {e}")
+            time.sleep(3)
+        else:
+            # 尚未跳转完成，等待或直接打开目标服务器 URL
+            time.sleep(2)
+            if attempt >= 1 and _normalize_url(sb.get_current_url()) != expected_url:
+                print(f"🔄 页面未自动跳转, 直接访问目标服务器页: {expected_url}")
+                try:
+                    sb.open(expected_url)
+                    sb.wait_for_ready_state_complete()
+                except Exception as e:
+                    print(f"⚠️ 直接访问服务器页异常: {e}")
+                time.sleep(3)
+
+    # 最终确认是否到达目标服务器页
+    reached = False
     for _ in range(10):
-        cur_url = sb.get_current_url().split('?')[0]
-        if cur_url == expected_url_prefix:
+        _dismiss_announcement_popup(sb)
+        cur_clean = _normalize_url(sb.get_current_url())
+        if cur_clean == expected_url:
+            reached = True
             break
         time.sleep(1)
-    else:
+
+    if not reached:
+        try:
+            sb.save_screenshot("visit_server_fail.png")
+        except Exception:
+            pass
         return False, {"server_id": server_id, "error": f"跳转后 URL 不匹配，当前: {sb.get_current_url()}"}
+
+    # 停留片刻确保服务器详情页加载完成与活跃状态上报
+    time.sleep(3)
+    _dismiss_announcement_popup(sb)
 
     page_title = sb.get_title() or ""
     server_name = ""
